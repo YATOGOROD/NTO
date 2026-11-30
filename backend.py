@@ -14,7 +14,7 @@ app = Flask(__name__)
 app.json.ensure_ascii = False
 BACKEND_ID = uuid.uuid4().hex
 
-@app.route("/handle", methods=["POST"])
+@app.route("/handle", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 def handle():
     return jsonify(
         message="PONG",

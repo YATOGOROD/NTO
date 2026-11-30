@@ -1,19 +1,40 @@
 import sys
 from urllib.parse import urlsplit
+import random
+import threading
+import time
 
-from flask import Flask, jsonify, request
+import requests
+from flask import Flask, Response, jsonify, request
 from werkzeug.serving import make_server
 
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
+
 MAX_BACKENDS = 10
+CONNECT_TIMEOUT = 1.5
+READ_TIMEOUT = 3.0
+TOTAL_DEADLINE = 8.0
 
-
-# id -> {"url": str, "requests_count": int}
-# TODO(A): заменить на потокобезопасный BackendRegistry (Lock, atomарный acquire,
-#          random.choice при равных счётчиках, тесты на распределение)
 backends: dict[str, dict] = {}
+backends_lock = threading.Lock()
+
+def acquire_backend() -> tuple[str, str] | None:
+    with backends_lock:
+        if not backends:
+            return None
+        min_count = min(item["requests_count"] for item in backends.values())
+        candidates = [(bid, item["url"]) for bid, item in backends.items() if item["requests_count"] == min_count]
+        backend_id, url = random.choice(candidates)
+        backends[backend_id]["requests_count"] += 1
+        return backend_id, url
+
+
+def drop_backend(backend_id: str) -> None:
+    with backends_lock:
+        backends.pop(backend_id, None)
+
 
 # Единый формат ошибки
 def json_error(message: str, code: int):
@@ -67,17 +88,17 @@ def register():
         return json_error(error, 400)
 
     url = url.rstrip("/")
+    with backends_lock:
+        if backend_id in backends:
+            return json_error(f"Бэкенд с id '{backend_id}' уже зарегистрирован", 409)
+        
+        if any(b["url"] == url for b in backends.values()):
+            return json_error(f"Бэкенд с url '{url}' уже зарегистрирован", 409)
 
-    if backend_id in backends:
-        return json_error(f"Бэкенд с id '{backend_id}' уже зарегистрирован", 409)
-    
-    if any(b["url"] == url for b in backends.values()):
-        return json_error(f"Бэкенд с url '{url}' уже зарегистрирован", 409)
+        if len(backends) >= MAX_BACKENDS:
+            return json_error(f"Достигнут лимит: не более {MAX_BACKENDS} бэкендов", 409)
 
-    if len(backends) >= MAX_BACKENDS:
-        return json_error(f"Достигнут лимит: не более {MAX_BACKENDS} бэкендов", 409)
-
-    backends[backend_id] = {"url": url, "requests_count": 0}
+        backends[backend_id] = {"url": url, "requests_count": 0}
     return jsonify(status="ok", id=backend_id, url=url, requests_count=0), 200
 
 @app.post("/unregister")
@@ -88,10 +109,40 @@ def unregister():
     backend_id = data.get("id")
     if not isinstance(backend_id, str) or not backend_id.strip():
         return json_error("Поле 'id' обязательно и должно быть непустой строкой", 400)
-    if backend_id not in backends:
-        return json_error(f"Бэкенд с id '{backend_id}' не найден", 404)
-    del backends[backend_id]
+    with backends_lock:
+        if backend_id not in backends:
+            return json_error(f"Бэкенд с id '{backend_id}' не найден", 404)
+        del backends[backend_id]
     return jsonify(status="ok", id=backend_id), 200
+
+
+@app.route("/handle", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+def handle():
+    body = request.get_data()
+    content_type = request.headers.get("Content-Type", "application/json")
+    deadline = time.monotonic() + TOTAL_DEADLINE
+
+    while True:
+        picked = acquire_backend()
+        if picked is None:
+            return json_error("Нет доступных бэкендов", 503)
+        backend_id, base_url = picked
+        try:
+            resp = requests.request(
+                request.method,
+                f"{base_url}/handle",
+                data=body,
+                headers={"Content-Type": content_type},
+                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)
+            )
+        except requests.RequestException:
+            drop_backend(backend_id)
+            if time.monotonic() > deadline:
+                return json_error("Все бэкенды недоступны: превышено время ожидания", 504)
+            continue
+        return Response(resp.content, status=resp.status_code, content_type=resp.headers.get(
+            "Content-Type", "application/json"
+        ))
 
 
 def main():
